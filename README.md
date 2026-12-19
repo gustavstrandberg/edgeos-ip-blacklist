@@ -1,3 +1,7 @@
+# EdgeOS IP blacklist
+
+Choose the implementation before copying files. The [v3 draft](v3/README.md) provides a reviewed dual-stack migration for existing installations. The original Bash installation remains below. Keep the loader and updater from the same generation together.
+
 ## Ubiquiti Networks EdgeRouter Firewall BlockList Management
 -------------------------------------------------------------
 Automated management of network and host address blocklists, for use
