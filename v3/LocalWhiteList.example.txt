@@ -1,0 +1,4 @@
+# Copy to /config/user-data/LocalWhiteList.txt and add your own addresses.
+# Include WAN networks, routed IPv6 prefixes, VPN endpoints and critical DNS.
+# 192.0.2.0/24
+# 2001:db8::/48

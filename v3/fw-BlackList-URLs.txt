@@ -1,0 +1,12 @@
+https://www.team-cymru.org/Services/Bogons/fullbogons-ipv4.txt
+https://www.team-cymru.org/Services/Bogons/fullbogons-ipv6.txt
+https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt
+https://www.spamhaus.org/drop/drop.txt
+https://www.spamhaus.org/drop/dropv6.txt
+https://lists.blocklist.de/lists/all.txt
+https://iplists.firehol.org/files/firehol_level1.netset
+https://www.stopforumspam.com/downloads/toxic_ip_cidr.txt
+https://feodotracker.abuse.ch/downloads/ipblocklist.txt
+https://blocklist.greensnow.co/greensnow.txt
+https://raw.githubusercontent.com/alternativesurfer/blacklists/master/iplist.txt
+https://www.binarydefense.com/banlist.txt
