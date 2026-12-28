@@ -1,4 +1,4 @@
-# EdgeOS blacklist v3.1 draft
+# EdgeOS Blacklist Manager v3.1.0
 
 This optional migration builds on the Waterside Consulting EdgeOS blacklist project under the [original MIT license](../LICENSE). The repository root retains the original updater, boot loader and feed list. Use the files in this directory together.
 
@@ -15,13 +15,13 @@ Verified on an EdgeRouter 4 with EdgeOS 4.0.0-rc.1 and Entware Python 3.14.7 on 
 | Actual reboot and offline snapshot restore | Passed; 27,665 IPv4 and 160,313 IPv6 prefixes restored |
 | Firewall references and two site-to-site IPsec tunnels | Preserved/re-established |
 
-Peak Python RSS during staging was 44,456 kB. The scheduler was configured and its cron entry verified; the first unattended scheduled execution is still pending. ER-X, ER-Lite and other models have not been tested with this version.
+Peak Python RSS during staging was 44,456 kB. Unattended scheduled execution was verified on 28 December 2026. Both scheduled updates completed successfully in 248.9 and 246.2 seconds. The noon update activated 24,939 IPv4 and 159,810 IPv6 prefixes, with matching persistent snapshots and active IPsets. ER-X, ER-Lite and other models have not been tested with this version.
 
 Model names are unrestricted, not an assurance of compatibility with every EdgeRouter. Check each firmware and CPU build for Bash, awk, flock, stat, sha256sum, logger, /usr/sbin/ipset with hash:net for both families and /usr/bin/curl with HTTPS and --max-filesize. Updates require Python 3.10+ with the standard library, preferably /opt/bin/python3 or otherwise /usr/bin/python3. Boot restore needs neither Python nor Internet. Smaller models must have RAM for two generations of sets, feed processing and /run storage. Check `free -h` and `df -h /run /config` during staging. Legacy firmware may lack these dependencies.
 
 ## Migrate an existing dual-stack installation
 
-Use a local management connection and keep recovery access. This draft expects populated Nets4-BlackList and Nets6-BlackList hash:net sets with 100 to 262144 entries each and plain address or CIDR members. First activation snapshots both live sets. Empty installations need a populated baseline before migration. Existing firewall rule order and references stay under your control.
+Use a local management connection and keep recovery access. This release expects populated Nets4-BlackList and Nets6-BlackList hash:net sets with 100 to 262144 entries each and plain address or CIDR members. First activation snapshots both live sets. Empty installations need a populated baseline before migration. Existing firewall rule order and references stay under your control.
 
 1. Before changing any scheduler settings, back up the complete startup configuration (`/config/config.boot`), scheduler settings, scripts, boot hook, exclusions and snapshots outside post-config.d. Verify the backup and keep a secure off-router copy. Configuration backups can contain credentials. Disable the old job only after checking the configuration diff; after any commit failure, stop and inspect the active configuration. Never save a failed commit. Wait for any active updater to exit. The old model-specific preview and new runtime directories use different locks. Never run both writers together.
 2. Review the 12 example HTTPS feeds and provider terms. Entries must be addresses or CIDRs with optional # or semicolon comments. A download failure may reuse a validated cache less than 24 hours old. A parse failure rejects the candidate. Keep your existing LocalWhiteList.txt and optional LocalBlackList.txt. Explicitly add your WAN, VPN endpoints, DNS and delegated prefixes to the whitelist before switching. Earlier private builds embedded site exemptions. This version removes those. Whitelist entries override all feeds.
