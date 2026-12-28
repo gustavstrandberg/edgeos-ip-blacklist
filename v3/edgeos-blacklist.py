@@ -89,6 +89,7 @@ class Feed(NamedTuple):
     interval: int = 11 * HOUR
     max_age: int = 48 * HOUR
     mode: str = 'required'
+    max_data_age: int | None = None
 
 class FeedResult(NamedTuple):
     rows: list
@@ -104,11 +105,11 @@ def feed_label(feed):
     p=urlsplit(feed.url)
     return p.scheme+'://'+p.netloc+p.path+(' [id '+feed_id(feed)[:12]+']' if p.query else '')
 
-def hours(value):
+def hours(value,maximum=168):
     check(re.fullmatch(r'[1-9][0-9]{0,2}h',value),
           'duration must be whole hours, e.g. 24h')
     n=int(value[:-1])
-    check(1<=n<=168,'duration outside 1h..168h')
+    check(1<=n<=maximum,f'duration outside 1h..{maximum}h')
     return n*HOUR
 
 def inputs():
@@ -127,7 +128,7 @@ def inputs():
         options={}
         for field in opts:
             k,sep,value=field.partition('=')
-            check(sep and k in ('format','interval','max-age','mode') and k not in options,
+            check(sep and k in ('format','interval','max-age','max-data-age','mode') and k not in options,
                   f'line {i}: invalid or duplicate feed option')
             options[k]=value
         fmt=options.get('format',SPAMHAUS.get(u,'text'))
@@ -141,7 +142,12 @@ def inputs():
         check(u not in SPAMHAUS or interval>=24*HOUR,f'line {i}: Spamhaus interval must be >=24h')
         mode=options.get('mode','required')
         check(mode in ('required','optional','monitor'),f'line {i}: invalid feed mode')
-        feeds.append(Feed(u,fmt,interval,max_age,mode))
+        max_data_age=None
+        if 'max-data-age' in options:
+            check(fmt in ('spamhaus-v4','spamhaus-v6'),
+                  f'line {i}: max-data-age requires Spamhaus JSON')
+            max_data_age=hours(options['max-data-age'],720)
+        feeds.append(Feed(u,fmt,interval,max_age,mode,max_data_age))
     check(0<len(feeds)<=40,'check feed count')
     check(any(f.mode=='required' for f in feeds),'at least one required feed needed')
     return feeds
@@ -153,7 +159,7 @@ def json_object(pairs):
         out[k]=v
     return out
 
-def spamhaus_rows(lines,version,now,max_age):
+def spamhaus_rows(lines,version,now,max_data_age=None):
     """Official DROP NDJSON: CIDR records followed by a metadata record."""
     rows=[]
     metadata=None
@@ -172,9 +178,14 @@ def spamhaus_rows(lines,version,now,max_age):
         else:
             stamp=obj.get('timestamp')
             copyright=obj.get('copyright')
-            check(type(stamp) in (int,float) and 0<stamp<=now+300
-                  and now-stamp<=max_age,
-                  'missing, future or stale Spamhaus timestamp')
+            # The provider timestamp describes the dataset, not the age of
+            # our download. An unchanged DROP list may legitimately be old.
+            check(type(stamp) in (int,float) and 0<stamp<float('inf'),
+                  'missing or invalid Spamhaus timestamp')
+            check(stamp<=now+300,'future Spamhaus timestamp')
+            if max_data_age is not None:
+                check(now-stamp<=max_data_age,
+                      'Spamhaus timestamp exceeds configured max-data-age')
             check(isinstance(copyright,str) and 0<len(copyright)<=2048
                   and 'spamhaus' in copyright.lower(),'invalid Spamhaus attribution')
             check(obj.get('type')=='metadata','unexpected Spamhaus metadata type')
@@ -193,7 +204,7 @@ def validate_payload(feed,payload,now):
         rows=parse_lines(lines)
         metadata={}
     else:
-        rows,metadata=spamhaus_rows(lines,int(feed.format[-1]),now,feed.max_age)
+        rows,metadata=spamhaus_rows(lines,int(feed.format[-1]),now,feed.max_data_age)
     checked_rows=[]
     expected={
         'https://www.team-cymru.org/Services/Bogons/fullbogons-ipv4.txt':4,
@@ -394,6 +405,11 @@ def preview():
             if result.metadata:
                 entry['provider_timestamp']=result.metadata['timestamp']
                 entry['provider_copyright']=result.metadata['copyright']
+                age=max(0,int(time.time()-result.metadata['timestamp']))
+                entry['provider_age_seconds']=age
+                if age>48*HOUR:
+                    log(f'{feed_label(feed)}: provider timestamp is {age}s old; '
+                        'review dataset age (cache freshness checked separately)')
             log(f'{feed_label(feed)}: {len(result.rows)} entries ({result.status}, age={result.age}s)')
             if feed.mode=='monitor':
                 monitors.append((entry,ranges))
@@ -447,7 +463,7 @@ def command(*args,**kw):
 STORE=DATA/'blacklist-v3'
 
 def policy():
-    h=hashlib.sha256(b"edgeos-blacklist-v3.2-feed-policy\0"+PROTECT.encode())
+    h=hashlib.sha256(b"edgeos-blacklist-v3.2-feed-policy-v2\0"+PROTECT.encode())
     for fn in ('LocalWhiteList.txt','LocalBlackList.txt','fw-BlackList-URLs.txt'):
         p=DATA/fn
         h.update(b'\0'+(p.read_bytes() if p.exists() else b''))

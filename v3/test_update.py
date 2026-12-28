@@ -124,7 +124,10 @@ class FeedTest(unittest.TestCase):
         self.assertEqual(a.interval,11*3600)
         self.assertEqual(b.format,'spamhaus-v4')
         self.assertEqual(b.interval,24*3600)
+        self.assertIsNone(b.max_data_age)
         self.assertEqual(c.mode,'monitor')
+        file.write_text('https://www.spamhaus.org/drop/drop_v6.json max-data-age=336h\n')
+        self.assertEqual(u.inputs()[0].max_data_age,336*3600)
         for bad in (
             self.url+' interval=0h',
             self.url+' max-age=1h',
@@ -135,6 +138,9 @@ class FeedTest(unittest.TestCase):
             self.url+'\n'+self.url,
             'https://www.spamhaus.org/drop/drop_v4.json interval=12h',
             'https://www.spamhaus.org/drop/drop_v4.json format=text',
+            self.url+' max-data-age=48h',
+            'https://www.spamhaus.org/drop/drop_v6.json max-data-age=721h',
+            'https://www.spamhaus.org/drop/drop_v6.json max-data-age=0h',
         ):
             with self.subTest(bad=bad):
                 file.write_text(bad+'\n')
@@ -157,8 +163,12 @@ class FeedTest(unittest.TestCase):
             self.assertIn('Spamhaus',meta['copyright'])
             for bad in (data.splitlines()[0],data+b'{}\n',
                         self.spamhaus(10-v),
-                        self.spamhaus(v,timestamp=self.clock-49*3600),
                         self.spamhaus(v,timestamp=self.clock+1000),
+                        self.spamhaus(v,timestamp=None),
+                        self.spamhaus(v,timestamp=True),
+                        self.spamhaus(v,timestamp=0),
+                        self.spamhaus(v,timestamp=float('inf')),
+                        self.spamhaus(v,timestamp=float('nan')),
                         self.spamhaus(v,records=2),
                         self.spamhaus(v,copyright='unattributed'),
                         self.spamhaus(v,type='unknown'),
@@ -166,6 +176,49 @@ class FeedTest(unittest.TestCase):
                 with self.subTest(v=v,bad=bad):
                     with self.assertRaises(ValueError):
                         u.validate_payload(f,bad,self.clock)
+
+    def test_spamhaus_data_age_independent_of_cache_age(self):
+        f=u.Feed('https://www.spamhaus.org/drop/drop_v6.json','spamhaus-v6',
+                 interval=24*3600,max_age=48*3600)
+        old=self.spamhaus(6,timestamp=int(self.clock-6*86400))
+        rows,meta=u.validate_payload(f,old,self.clock)
+        self.assertEqual(len(rows),1)
+        self.assertGreater(self.clock-meta['timestamp'],f.max_age)
+        with self.assertRaisesRegex(ValueError,'max-data-age'):
+            u.validate_payload(f._replace(max_data_age=48*3600),old,self.clock)
+        self.assertEqual(u.validate_payload(f._replace(max_data_age=336*3600),
+                                            old,self.clock),(rows,meta))
+        with mock.patch.object(u,'download',return_value=old) as dl:
+            self.assertEqual(u.fetch(f).status,'downloaded')
+            self.assertEqual(u.fetch(f).status,'scheduled-cache')
+            self.assertEqual(dl.call_count,1)
+            self.age(f,25)
+            dl.side_effect=OSError('offline')
+            self.assertEqual(u.fetch(f).status,'fallback-cache')
+            self.age(f,49)
+            with self.assertRaisesRegex(ValueError,'cache expired'):
+                u.fetch(f)
+            self.assertEqual(dl.call_count,3)
+
+    def test_spamhaus_provider_age_reporting(self):
+        url='https://www.spamhaus.org/drop/drop_v6.json'
+        (u.DATA/'fw-BlackList-URLs.txt').write_text(self.url+'\n'+url+'\n')
+        base=[u.net(f'198.51.100.{2*i}') for i in range(110)]
+        base.extend(u.net(f'3fff:1::{2*i}') for i in range(110))
+        stamp=int(self.clock-6*86400)
+        def fetch(feed):
+            if feed.url==url:
+                rows,meta=u.validate_payload(feed,self.spamhaus(6,timestamp=stamp),self.clock)
+                return u.FeedResult(rows,'downloaded',0,meta)
+            return u.FeedResult(base,'downloaded',0,{})
+        with mock.patch.object(u,'fetch',side_effect=fetch), mock.patch.object(u,'log') as log:
+            u.preview()
+        report=json.loads((u.ROOT/'feed-stats.json').read_text())
+        entry=next(e for e in report['feeds'] if e['source']==url)
+        self.assertEqual(entry['provider_timestamp'],stamp)
+        self.assertGreaterEqual(entry['provider_age_seconds'],6*86400)
+        self.assertEqual(entry['cache_age_seconds'],0)
+        self.assertTrue(any('review dataset age' in c.args[0] for c in log.call_args_list))
 
     def test_persistent_rate_limit_fallback_and_expiry(self):
         data=b'198.51.100.1\n'

@@ -2,7 +2,7 @@
 
 This optional migration builds on the Waterside Consulting EdgeOS blacklist project under the [original MIT license](../LICENSE). The repository root retains the original updater, boot loader and feed list. Use the files in this directory together.
 
-**Development preview:** v3.2 has offline tests but has not been validated on EdgeRouter hardware or against the live provider payloads. Use [v3.1.0](https://github.com/gustavstrandberg/edgeos-ip-blacklist/tree/v3.1.0/v3) for the tested release. Do not mix v3.2 feed configuration with the legacy updater or v3.1 Python parser.
+**Development preview:** v3.2 has offline tests. An isolated ER-4 test on 28 December 2026 downloaded all 12 feeds; the initial Spamhaus IPv6 timestamp check rejected the candidate before staging, leaving v3.1.0 active. The corrected timestamp policy still needs live validation. Use [v3.1.0](https://github.com/gustavstrandberg/edgeos-ip-blacklist/tree/v3.1.0/v3) for the tested release. Do not mix v3.2 feed configuration with the legacy updater or v3.1 Python parser.
 
 ## Compatibility
 
@@ -47,7 +47,11 @@ On subsequent invocations, a still-valid cache can be used until the minimum int
 
 ### Spamhaus
 
-The Spamhaus Project provides the [official DROP data and terms](https://www.spamhaus.org/blocklists/do-not-route-or-peer/). The v3.2 examples use [IPv4 NDJSON](https://www.spamhaus.org/drop/drop_v4.json) and [IPv6 NDJSON](https://www.spamhaus.org/drop/drop_v6.json); the provider format is detected by these exact URLs. The parser checks each CIDR family, requires a final timestamp and attribution record, validates the record count if provided, and rejects stale or future timestamps. Legacy text URLs are accepted for transition, also with a minimum 24-hour interval. The raw validated cache retains the provider data, including its attribution, date and terms; source reports retain the timestamp and copyright alongside the combined snapshot. eDROP was incorporated into DROP in 2024 and is not included. No Spamhaus payload can exceed the configured max-age even if a recent download succeeded.
+The Spamhaus Project provides the [official DROP data and terms](https://www.spamhaus.org/blocklists/do-not-route-or-peer/). The v3.2 examples use [IPv4 NDJSON](https://www.spamhaus.org/drop/drop_v4.json) and [IPv6 NDJSON](https://www.spamhaus.org/drop/drop_v6.json); the provider format is detected by these exact URLs. The parser checks each CIDR family, requires a final timestamp and attribution record, validates the record count if provided, and rejects missing, invalid or future timestamps (allowing five minutes of clock skew). Legacy text URLs are accepted for transition, also with a minimum 24-hour interval. The raw validated cache retains the provider data, including its attribution, date and terms; source reports retain the timestamp, its age in seconds and copyright alongside the combined snapshot. eDROP was incorporated into DROP in 2024 and is not included.
+
+The provider timestamp is the dataset's modification time, not the time of our HTTPS download. DROP data may remain unchanged for several days. The initial ER-4 test exposed a likely false rejection because the parser applied the 48-hour cache age limit to that timestamp. By default, the updater now reports provider data older than 48 hours for review rather than rejecting it solely for age. This does not prove that the provider's data is current. The local cache must still be younger than `max-age` (48 hours by default); fallback use does not renew its age.
+
+Administrators who require a hard maximum provider timestamp age can explicitly set `max-data-age`, independently of cache age, on a Spamhaus JSON feed (whole hours from 1 to 720, for example `max-data-age=336h` for 14 days). This option rejects a payload older than the chosen limit even if just downloaded, and also applies when reading cached data. It is not enabled by default. Changing this option or upgrading from the initial v3.2 development policy requires a new reviewed activation. Do not reset persistent download-attempt markers to retry a rejected feed prematurely.
 
 ### Persistent cache and reporting
 
