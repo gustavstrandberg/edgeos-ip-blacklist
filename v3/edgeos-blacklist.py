@@ -2,6 +2,8 @@
 """EdgeOS reviewed blacklist updates. Default mode creates a preview only."""
 import argparse, fcntl, hashlib, ipaddress as ip, os, re, secrets, shutil
 import subprocess as sp
+import heapq, io, json, stat
+from typing import NamedTuple
 import sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -27,15 +29,19 @@ def net(token):
     check(n.prefixlen>0,'default route refused')
     a=int(n.network_address)
     return n.version,(a,a+n.num_addresses-1)
+def parse_lines(lines, label='feed'):
+    for i,line in enumerate(lines,1):
+        t=re.split('[#;]',line,maxsplit=1)[0].strip()
+        if not t or t.startswith('//'): continue
+        if t.startswith('ALL:'): t=t[4:].strip()
+        try: yield net(t)
+        except ValueError:
+            raise ValueError(f'line {i} invalid in {label}') from None
+
 def parse(path,local=False):
-    with path.open(encoding='utf-8-sig',errors='replace') as f:
-        for i,line in enumerate(f,1):
-            t=re.split('[#;]',line,maxsplit=1)[0].strip()
-            if not t or t.startswith('//'): continue
-            if t.startswith('ALL:'): t=t[4:].strip()
-            try: yield net(t)
-            except ValueError:
-                raise ValueError(f'line {i} invalid in '+(path.name if local else 'feed')) from None
+    with path.open(encoding='utf-8-sig') as f:
+        yield from parse_lines(f,path.name if local else 'feed')
+
 def merge(values):
     out=[]
     for a,b in sorted(values):
@@ -58,98 +64,390 @@ def prefixes(v,data,white):
     addr=ip.IPv4Address if v==4 else ip.IPv6Address
     for a,b in subtract(data,merge(white)):
         yield from ip.summarize_address_range(addr(a),addr(b))
-def inputs():
-    urls=[]
-    for line in (DATA/'fw-BlackList-URLs.txt').read_text().splitlines():
-        u=line.split('#')[0].strip()
-        if not u: continue
-        p=urlsplit(u)
-        check(p.scheme=='https' and p.hostname and not p.username and not any(c.isspace() for c in u),'Only HTTPS feeds allowed. Check URL list')
-        if u not in urls: urls.append(u)
-    check(0<len(urls)<=40,'check feed count')
-    return urls
-def fetch(u):
-    key=hashlib.sha256(u.encode()).hexdigest()
-    cached=ROOT/key
-    with tempfile.TemporaryDirectory(dir=ROOT) as td:
-        tmp=Path(td)/'feed'
-        result=sp.run(['/usr/bin/curl','-q','-4','-fsL','--proto','=https',
-            '--proto-redir','=https','--max-redirs','3','--connect-timeout','10',
-            '--max-time','60','--max-filesize','8388608','-o',str(tmp),
-            '-w','%{http_code}','--',u],capture_output=True,timeout=70)
-        host=urlsplit(u).hostname
-        if result.returncode or result.stdout!=b'200':
-            check(cached.exists() and 0<=time.time()-cached.stat().st_mtime<86400,
-                  f'curl={result.returncode} HTTP={result.stdout[:3]!r}, no fresh cache')
-            log(f'{host} using previously validated cache after download failure',True)
-            tmp=cached
-        check(tmp.stat().st_size <= 8388608,'feed too large')
-        rows=[]
-        for v,r in parse(tmp):
-            check(len(rows)<400000,'too many rows')
-            if host not in ('www.team-cymru.org','team-cymru.org'):
-                width=r[1]-r[0]+1
-                if width > (2**24 if v==4 else 2**108):
-                    addr=ip.IPv4Address if v==4 else ip.IPv6Address
-                    cidr=f'{addr(r[0])}/{addr(0).max_prefixlen-width.bit_length()+1}'
-                    if (u=='https://iplists.firehol.org/files/firehol_level1.netset'
-                            and v==4 and r[0]>=0xe0000000):
-                        log(f'{host}: skipped {cidr} inside protected 224.0.0.0/3')
-                        continue
-                    raise ValueError(f'oversized prefix {cidr} outside bogon feed')
-            rows.append((v,r))
-        check(rows,'no usable entries (possibly empty feed)')
-        if tmp!=cached: os.replace(tmp,cached)
-        log(f'{host}: {len(rows)} entries')
-        return rows
 def digest(folder):
     h=hashlib.sha256()
     for v in VERS:
         with (folder/str(v)).open('rb') as f:
             for chunk in iter(lambda:f.read(65536),b''): h.update(chunk)
     return h.hexdigest()
+# Keep the persistent snapshot format unchanged; feed caches are independent.
+CACHE = DATA/'blacklist-feed-cache'
+MAX_FEED = 8 * 1024 * 1024
+MAX_CACHE = 64 * 1024 * 1024
+MAX_ROWS = 600000
+HOUR = 3600
+SPAMHAUS = {
+    'https://www.spamhaus.org/drop/drop_v4.json': 'spamhaus-v4',
+    'https://www.spamhaus.org/drop/drop_v6.json': 'spamhaus-v6',
+    'https://www.spamhaus.org/drop/drop.txt': 'text',
+    'https://www.spamhaus.org/drop/dropv6.txt': 'text',
+}
+
+class Feed(NamedTuple):
+    url: str
+    format: str = 'text'
+    interval: int = 11 * HOUR
+    max_age: int = 48 * HOUR
+    mode: str = 'required'
+
+class FeedResult(NamedTuple):
+    rows: list
+    status: str
+    age: int
+    metadata: dict
+
+def feed_id(feed):
+    return hashlib.sha256(feed.url.encode()).hexdigest()
+
+def feed_label(feed):
+    # Avoid exposing URL query parameters in logs or reports.
+    p=urlsplit(feed.url)
+    return p.scheme+'://'+p.netloc+p.path+(' [id '+feed_id(feed)[:12]+']' if p.query else '')
+
+def hours(value):
+    check(re.fullmatch(r'[1-9][0-9]{0,2}h',value),
+          'duration must be whole hours, e.g. 24h')
+    n=int(value[:-1])
+    check(1<=n<=168,'duration outside 1h..168h')
+    return n*HOUR
+
+def inputs():
+    feeds=[]
+    seen=set()
+    for i,line in enumerate((DATA/'fw-BlackList-URLs.txt').read_text().splitlines(),1):
+        fields=line.split('#',1)[0].split()
+        if not fields: continue
+        u,*opts=fields
+        p=urlsplit(u)
+        check(p.scheme=='https' and p.hostname and not p.username and not p.password
+              and not p.fragment and not any(ord(c)<33 or ord(c)>126 for c in u),
+              f'line {i}: only HTTPS feeds allowed')
+        check(u not in seen,f'line {i}: duplicate feed URL')
+        seen.add(u)
+        options={}
+        for field in opts:
+            k,sep,value=field.partition('=')
+            check(sep and k in ('format','interval','max-age','mode') and k not in options,
+                  f'line {i}: invalid or duplicate feed option')
+            options[k]=value
+        fmt=options.get('format',SPAMHAUS.get(u,'text'))
+        check(fmt in ('text','spamhaus-v4','spamhaus-v6'),f'line {i}: invalid format')
+        check(u not in SPAMHAUS or fmt==SPAMHAUS[u],f'line {i}: wrong Spamhaus format')
+        # Restrict specialized formats to the documented provider endpoints.
+        check(fmt=='text' or SPAMHAUS.get(u)==fmt,f'line {i}: unexpected JSON feed URL')
+        interval=hours(options.get('interval','24h' if u in SPAMHAUS else '11h'))
+        max_age=hours(options.get('max-age','48h'))
+        check(max_age>interval,f'line {i}: max-age must exceed interval')
+        check(u not in SPAMHAUS or interval>=24*HOUR,f'line {i}: Spamhaus interval must be >=24h')
+        mode=options.get('mode','required')
+        check(mode in ('required','optional','monitor'),f'line {i}: invalid feed mode')
+        feeds.append(Feed(u,fmt,interval,max_age,mode))
+    check(0<len(feeds)<=40,'check feed count')
+    check(any(f.mode=='required' for f in feeds),'at least one required feed needed')
+    return feeds
+
+def json_object(pairs):
+    out={}
+    for k,v in pairs:
+        check(k not in out,'duplicate JSON field')
+        out[k]=v
+    return out
+
+def spamhaus_rows(lines,version,now,max_age):
+    """Official DROP NDJSON: CIDR records followed by a metadata record."""
+    rows=[]
+    metadata=None
+    for i,line in enumerate(lines,1):
+        if not line.strip(): continue
+        check(metadata is None,'data after Spamhaus metadata')
+        obj=json.loads(line,object_pairs_hook=json_object)
+        check(isinstance(obj,dict),f'Spamhaus line {i}: expected object')
+        if 'cidr' in obj:
+            check(obj.get('type') is None and isinstance(obj['cidr'],str)
+                  and '/' in obj['cidr'],'invalid Spamhaus CIDR record')
+            v,r=net(obj['cidr'])
+            check(v==version,'wrong Spamhaus address family')
+            rows.append((v,r))
+            check(len(rows)<=400000,'too many rows')
+        else:
+            stamp=obj.get('timestamp')
+            copyright=obj.get('copyright')
+            check(type(stamp) in (int,float) and 0<stamp<=now+300
+                  and now-stamp<=max_age,
+                  'missing, future or stale Spamhaus timestamp')
+            check(isinstance(copyright,str) and 0<len(copyright)<=2048
+                  and 'spamhaus' in copyright.lower(),'invalid Spamhaus attribution')
+            check(obj.get('type')=='metadata','unexpected Spamhaus metadata type')
+            if 'records' in obj:
+                check(type(obj['records']) is int and obj['records']==len(rows),
+                      'Spamhaus record count mismatch')
+            metadata=obj
+    check(rows and metadata is not None,'missing Spamhaus rows or final metadata')
+    return rows,metadata
+
+def validate_payload(feed,payload,now):
+    check(0<len(payload)<=MAX_FEED,'empty or oversized feed')
+    # Strict decoding avoids silently ignoring corrupted inputs.
+    lines=io.StringIO(payload.decode('utf-8-sig'))
+    if feed.format=='text':
+        rows=parse_lines(lines)
+        metadata={}
+    else:
+        rows,metadata=spamhaus_rows(lines,int(feed.format[-1]),now,feed.max_age)
+    checked_rows=[]
+    expected={
+        'https://www.team-cymru.org/Services/Bogons/fullbogons-ipv4.txt':4,
+        'https://www.team-cymru.org/Services/Bogons/fullbogons-ipv6.txt':6,
+        'https://www.nubi-network.com/list.txt':4,
+    }.get(feed.url)
+    host=urlsplit(feed.url).hostname
+    for v,r in rows:
+        check(expected is None or v==expected,'wrong feed address family')
+        check(len(checked_rows)<400000,'too many rows')
+        if host not in ('www.team-cymru.org','team-cymru.org'):
+            width=r[1]-r[0]+1
+            if width>(2**24 if v==4 else 2**108):
+                addr=ip.IPv4Address if v==4 else ip.IPv6Address
+                cidr=f'{addr(r[0])}/{addr(0).max_prefixlen-width.bit_length()+1}'
+                if (feed.url=='https://iplists.firehol.org/files/firehol_level1.netset'
+                        and v==4 and r[0]>=0xe0000000):
+                    log(f'{host}: skipped {cidr} inside protected 224.0.0.0/3')
+                    continue
+                raise ValueError(f'oversized prefix {cidr} outside bogon feed')
+        checked_rows.append((v,r))
+    check(checked_rows,'no usable entries (possibly empty feed)')
+    return checked_rows,metadata
+
+def private_cache():
+    CACHE.mkdir(mode=0o700,exist_ok=True)
+    check(not CACHE.is_symlink() and CACHE.stat().st_uid==os.geteuid()
+          and CACHE.stat().st_mode&0o077==0,'unsafe feed cache directory')
+
+def private_file(path):
+    st=path.lstat()
+    check(stat.S_ISREG(st.st_mode) and st.st_uid==os.geteuid() and st.st_mode&0o077==0,
+          'unsafe feed cache file')
+    return st
+
+def atomic_write(path,content):
+    # Same-filesystem atomic replacement; a crash cannot leave half a cache file.
+    fd,tmp=tempfile.mkstemp(prefix='.new-',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp,path)
+        dfd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def cache_read(feed,now):
+    path=CACHE/(feed_id(feed)+'.cache')
+    st=private_file(path)
+    age=now-st.st_mtime
+    check(0<=age<feed.max_age,'cache expired or clock moved backwards')
+    check(st.st_size<=MAX_FEED+65,'oversized cache')
+    with path.open('rb') as f:
+        checksum=f.readline(65)
+        payload=f.read(MAX_FEED+1)
+    check(checksum==hashlib.sha256(payload).hexdigest().encode()+b'\n',
+          'cache checksum mismatch')
+    rows,metadata=validate_payload(feed,payload,now)
+    return FeedResult(rows,'cached',int(age),metadata)
+
+def save_cache(feed,payload):
+    path=CACHE/(feed_id(feed)+'.cache')
+    content=hashlib.sha256(payload).hexdigest().encode()+b'\n'+payload
+    size=sum(private_file(p).st_size for p in CACHE.glob('*.cache') if p!=path)
+    check(size+len(content)<=MAX_CACHE,'persistent feed cache exceeds 64 MiB')
+    # Do not rewrite large unchanged feeds on flash.
+    if path.exists():
+        private_file(path)
+        with path.open('rb') as f:
+            previous=f.read(MAX_FEED+66)
+        if previous==content:
+            os.utime(path,None)
+            return
+    atomic_write(path,content)
+
+def prune_cache(feeds):
+    keep={feed_id(f) for f in feeds}
+    for path in CACHE.iterdir():
+        if re.fullmatch(r'[a-f0-9]{64}\.(cache|attempt)',path.name):
+            if path.name.split('.')[0] not in keep:
+                private_file(path)
+                path.unlink()
+
+def download(feed):
+    with tempfile.TemporaryDirectory(dir=ROOT) as td:
+        tmp=Path(td)/'feed'
+        result=sp.run(['/usr/bin/curl','-q','-4','-fsL','--proto','=https',
+            '--proto-redir','=https','--max-redirs','3','--connect-timeout','10',
+            '--max-time','60','--max-filesize',str(MAX_FEED),'-o',str(tmp),
+            '-w','%{http_code}','--',feed.url],capture_output=True,timeout=70)
+        check(result.returncode==0 and result.stdout==b'200',
+              f'curl={result.returncode} HTTP={result.stdout[:3]!r}')
+        check(tmp.stat().st_size<=MAX_FEED,'feed too large')
+        return tmp.read_bytes()
+
+def fetch(feed):
+    private_cache()
+    now=time.time()
+    key=feed_id(feed)
+    attempt=CACHE/(key+'.attempt')
+    cached=CACHE/(key+'.cache')
+
+    def read_cached(status):
+        return cache_read(feed,time.time())._replace(status=status)
+
+    # Persistent attempt marker enforces the minimum download interval even
+    # after failure or reboot. A bad clock must not bypass the rate limit.
+    if attempt.exists() or attempt.is_symlink():
+        age=now-private_file(attempt).st_mtime
+        check(age>=0,'feed attempt timestamp is in the future; check system time')
+        if age<feed.interval:
+            try: return read_cached('scheduled-cache')
+            except (ValueError,OSError) as exc:
+                raise ValueError(f'no valid cache; next download not yet due ({exc})') from exc
+    if cached.exists() or cached.is_symlink():
+        # A successful download can finish later than its attempt marker.
+        age=now-private_file(cached).st_mtime
+        check(age>=0,'feed cache timestamp is in the future; check system time')
+        if age<feed.interval:
+            return read_cached('scheduled-cache')
+    atomic_write(attempt,b'attempt\n')
+    try:
+        payload=download(feed)
+    except (ValueError,OSError,sp.TimeoutExpired) as exc:
+        try: result=read_cached('fallback-cache')
+        except (ValueError,OSError) as cache_exc:
+            raise ValueError(f'download failed ({exc}); no valid cache ({cache_exc})') from exc
+        log(f'{feed_label(feed)}: download failed ({exc}); using validated cache',True)
+        return result
+    # A syntactically or semantically bad downloaded payload is not trusted.
+    # Required feeds reject the whole candidate; optional/monitor may reuse
+    # their validated cache. Never overwrite a cache with invalid bytes.
+    try:
+        rows,metadata=validate_payload(feed,payload,time.time())
+    except ValueError as exc:
+        if feed.mode=='required': raise
+        try: result=read_cached('fallback-cache')
+        except (ValueError,OSError): raise exc
+        log(f'{feed_label(feed)}: invalid download; using validated cache',True)
+        return result
+    save_cache(feed,payload)
+    return FeedResult(rows,'downloaded',0,metadata)
+
+def coverage(ranges):
+    return sum(b-a+1 for a,b in ranges)
+
+def exclusive_counts(sources):
+    """Count addresses appearing in exactly one active source, not rows."""
+    counts=[0]*len(sources)
+    def events(ranges,i):
+        for a,b in ranges:
+            yield a,i,True
+            yield b+1,i,False
+    active=set()
+    last=0
+    for point,i,start in heapq.merge(*(events(r,i) for i,r in enumerate(sources))):
+        if len(active)==1:
+            counts[next(iter(active))]+=point-last
+        if start: active.add(i)
+        else: active.remove(i)
+        last=point
+    return counts
+
 def preview():
-    (ROOT/'ready').unlink(missing_ok=True)
-    data={4:[],6:[]}
+    for marker in ('ready','feed-stats.json'):
+        (ROOT/marker).unlink(missing_ok=True)
     white={4:[],6:[]}
+    local={4:[],6:[]}
     for t in PROTECT.split():
         v,r=net(t)
         white[v].append(r)
-    for fn,target in [('LocalWhiteList.txt',white),('LocalBlackList.txt',data)]:
+    for fn,target in [('LocalWhiteList.txt',white),('LocalBlackList.txt',local)]:
         path=DATA/fn
         if fn.startswith('LocalWhite') or path.exists():
             for v,r in parse(path,True): target[v].append(r)
+    white={v:merge(white[v]) for v in VERS}
+    local={v:list(subtract(local[v],white[v])) for v in VERS}
+    feeds=inputs()
+    private_cache()
+    prune_cache(feeds)
+    sources=[local]
+    report=[{'source':'LocalBlackList.txt','mode':'local','status':'local'}]
     failed=0
-    for u in inputs():
+    total_rows=0
+    monitors=[]
+    for feed in feeds:
+        entry={'source':feed_label(feed),'id':feed_id(feed),'mode':feed.mode,'format':feed.format}
         try:
-            for v,r in fetch(u): data[v].append(r)
-        except (ValueError,OSError,sp.TimeoutExpired) as e:
-            log(f'{urlsplit(u).hostname}: {e}',True)
-            failed+=1
-    check(not failed,f'{failed} feed failures, preview rejected')
+            result=fetch(feed)
+            total_rows+=len(result.rows)
+            check(total_rows<=MAX_ROWS,'combined feed row cap exceeded')
+            ranges={v:list(subtract([r for f,r in result.rows if f==v],white[v])) for v in VERS}
+            entry.update(status=result.status,cache_age_seconds=result.age,rows=len(result.rows))
+            if result.metadata:
+                entry['provider_timestamp']=result.metadata['timestamp']
+                entry['provider_copyright']=result.metadata['copyright']
+            log(f'{feed_label(feed)}: {len(result.rows)} entries ({result.status}, age={result.age}s)')
+            if feed.mode=='monitor':
+                monitors.append((entry,ranges))
+            else:
+                sources.append(ranges)
+                report.append(entry)
+        except (ValueError,OSError,sp.TimeoutExpired) as exc:
+            log(f'{feed_label(feed)}: {exc} ({feed.mode})',True)
+            entry['status']='unavailable'
+            entry['error']=str(exc)
+            report.append(entry)
+            if feed.mode=='required': failed+=1
+    check(not failed,f'{failed} required feed failures, preview rejected')
+    check(total_rows<=MAX_ROWS,'combined feed row cap exceeded')
     for v in VERS:
+        ranges=[s[v] for s in sources]
+        # Failed optional/monitor feeds are appended later, so active reports
+        # are tracked by identity rather than relying on source row indices.
+        active=[e for e in report if e['status']!='unavailable']
+        unique=exclusive_counts(ranges)
+        union=merge(r for source in ranges for r in source)
+        for e,r,only in zip(active,ranges,unique):
+            e[f'ipv{v}_addresses']=coverage(r)
+            e[f'ipv{v}_exclusive_addresses']=only
+        for e,r in monitors:
+            e[f'ipv{v}_addresses']=coverage(r[v])
+            e[f'ipv{v}_additional_addresses']=coverage(subtract(r[v],union))
         count=total=0
+        addr=ip.IPv4Address if v==4 else ip.IPv6Address
         with (ROOT/str(v)).open('w') as f:
-            for n in prefixes(v,data[v],white[v]):
-                count+=1
-                check(count<=CAP,'entry cap exceeded')
-                total+=n.num_addresses
-                print(n,file=f)
+            for a,b in union:
+                for n in ip.summarize_address_range(addr(a),addr(b)):
+                    count+=1
+                    check(count<=CAP,'entry cap exceeded')
+                    total+=n.num_addresses
+                    print(n,file=f)
         check(count>=100,'unexpectedly small list')
         log(f'IPv{v}: {count} prefixes, {total} addresses. Review {ROOT/str(v)}')
+    report.extend(e for e,r in monitors)
     token=digest(ROOT)
+    atomic_write(ROOT/'feed-stats.json',json.dumps(
+        {'candidate_sha256':token,'feeds':report},indent=2).encode()+b'\n')
     (ROOT/'ready').write_text(token)
     with open('/proc/self/status') as status:
         for line in status:
             if line.startswith('VmHWM:'): log('Python peak RSS '+line.split(':')[1].strip())
+    log('Feed statistics: '+str(ROOT/'feed-stats.json'))
     log('Candidate SHA256 '+token)
 def command(*args,**kw):
     sp.run(['/usr/sbin/ipset',*args],check=True,**kw)
-import json
 STORE=DATA/'blacklist-v3'
 
 def policy():
-    h=hashlib.sha256(PROTECT.encode())
+    h=hashlib.sha256(b"edgeos-blacklist-v3.2-feed-policy\0"+PROTECT.encode())
     for fn in ('LocalWhiteList.txt','LocalBlackList.txt','fw-BlackList-URLs.txt'):
         p=DATA/fn
         h.update(b'\0'+(p.read_bytes() if p.exists() else b''))
@@ -295,6 +593,11 @@ def run(args):
             store_pair(Path(td),previous)
     log('Verifying persistent copy '+key)
     store_pair(ROOT,key)
+    # Retain source provenance (including provider attribution) with each
+    # newly activated snapshot; boot/rollback still need only files 4 and 6.
+    stats_report=(ROOT/'feed-stats.json').read_bytes()
+    check(json.loads(stats_report)['candidate_sha256']==key,'feed report mismatch')
+    atomic_write(STORE/key/'feed-stats.json',stats_report)
     log('Staging both address families')
     switch(STORE/key,stats,dict(current=key,previous=previous,policy=config))
     ready.unlink()
@@ -304,7 +607,7 @@ def run(args):
             shutil.rmtree(p)
 
 def main():
-    parser=argparse.ArgumentParser(description='Default is preview only. Use one writer only.')
+    parser=argparse.ArgumentParser(description='EdgeOS Blacklist Manager v3.2 development. Default is preview only. Use one writer only.')
     group=parser.add_mutually_exclusive_group()
     group.add_argument('--apply',metavar='PREVIEW_SHA256')
     for flag in ('stage-test','restore','rollback','auto'):

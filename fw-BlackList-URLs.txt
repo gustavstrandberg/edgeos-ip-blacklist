@@ -10,7 +10,7 @@
 #   - Review and edit as desired
 #   - Place this file in /config/user-data
 #
-# Last update: 2019 July 18
+# Last documentation review: 2026 December 28
 #
 #-----------------------------------------------------------
 #
@@ -27,7 +27,8 @@ https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt
 https://www.spamhaus.org/drop/drop.txt
 https://www.spamhaus.org/drop/dropv6.txt
 #
-# SpamHaus Extended DROP (Extended Don't Route or Peer)
+# SpamHaus Extended DROP (historical; incorporated into DROP in April 2024)
+# Legacy enabled entry retained for compatibility; review before using this old script.
 #  Also see https://www.spamhaus.org/drop/
 https://www.spamhaus.org/drop/edrop.txt
 #
@@ -128,10 +129,9 @@ https://iplists.firehol.org/files/firehol_level1.netset
 #   Also see https://www.binarydefense.com
 #https://www.binarydefense.com/banlist.txt
 #
-# BadIPs community-based abuse tracker
-#   Also see https://www.badips.com/
-#   There are many options - please see above and modify as needed before enabling
-#https://www.badips.com/get/list/any/2?age=30d
+# NUBI honeypot list (IPv4 only; optional, not validated here)
+#   Also see https://www.nubi-network.com/faq.php
+#https://www.nubi-network.com/list.txt
 #
 # OSINT Master list feed of all current C&C IPs using DGAs
 #   Also see http://osint.bambenekconsulting.com/feeds/
@@ -145,14 +145,13 @@ https://iplists.firehol.org/files/firehol_level1.netset
 #http://charles.the-haleys.org/smtp_dico_attack_with_timestamps.php?days=7
 #
 #-----------------------------------------------------------
-# Special entries
+# Archived entries. These should not be used.
 #
-# AutoShun
-#  Requires registration:  https://www.autoshun.org/register/
+# AutoShun (retired upstream in 2021)
 #https://www.autoshun.org/files/shunlist.csv
 #
-#-----------------------------------------------------------
-# Archived entries.  These should not be used.
+# BadIPs (went offline in 2020)
+#https://www.badips.com/get/list/any/2?age=30d
 #
 # PGL.YOYO AdServer list (Broken:  Do not use)
 #http://pgl.yoyo.org/as/iplist.php?format=&showintro=0

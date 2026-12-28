@@ -1,8 +1,12 @@
+# v3.2 feed configuration: HTTPS URL, then optional key=value fields.
+# Defaults: format=text interval=11h max-age=48h mode=required
+# Spamhaus: provider JSON and minimum 24h download interval.
+# All feeds below are required unless explicitly changed by the administrator.
 https://www.team-cymru.org/Services/Bogons/fullbogons-ipv4.txt
 https://www.team-cymru.org/Services/Bogons/fullbogons-ipv6.txt
 https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt
-https://www.spamhaus.org/drop/drop.txt
-https://www.spamhaus.org/drop/dropv6.txt
+https://www.spamhaus.org/drop/drop_v4.json format=spamhaus-v4 interval=24h max-age=48h
+https://www.spamhaus.org/drop/drop_v6.json format=spamhaus-v6 interval=24h max-age=48h
 https://lists.blocklist.de/lists/all.txt
 https://iplists.firehol.org/files/firehol_level1.netset
 https://www.stopforumspam.com/downloads/toxic_ip_cidr.txt
@@ -10,3 +14,7 @@ https://feodotracker.abuse.ch/downloads/ipblocklist.txt
 https://blocklist.greensnow.co/greensnow.txt
 https://raw.githubusercontent.com/alternativesurfer/blacklists/master/iplist.txt
 https://www.binarydefense.com/banlist.txt
+
+# Experimental IPv4 feed: uncomment to measure additional coverage only.
+# No addresses from monitor feeds are added to the firewall.
+#https://www.nubi-network.com/list.txt mode=monitor interval=11h max-age=24h

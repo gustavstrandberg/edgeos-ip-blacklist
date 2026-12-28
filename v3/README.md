@@ -1,10 +1,12 @@
-# EdgeOS Blacklist Manager v3.1.0
+# EdgeOS Blacklist Manager v3.2 (development)
 
 This optional migration builds on the Waterside Consulting EdgeOS blacklist project under the [original MIT license](../LICENSE). The repository root retains the original updater, boot loader and feed list. Use the files in this directory together.
 
+**Development preview:** v3.2 has offline tests but has not been validated on EdgeRouter hardware or against the live provider payloads. Use [v3.1.0](https://github.com/gustavstrandberg/edgeos-ip-blacklist/tree/v3.1.0/v3) for the tested release. Do not mix v3.2 feed configuration with the legacy updater or v3.1 Python parser.
+
 ## Compatibility
 
-Verified on an EdgeRouter 4 with EdgeOS 4.0.0-rc.1 and Entware Python 3.14.7 on 22 December 2026:
+The following results are for **v3.1.0**, not v3.2. Verified on an EdgeRouter 4 with EdgeOS 4.0.0-rc.1 and Entware Python 3.14.7 on 22 December 2026:
 
 | Test | Result |
 | --- | --- |
@@ -17,14 +19,68 @@ Verified on an EdgeRouter 4 with EdgeOS 4.0.0-rc.1 and Entware Python 3.14.7 on 
 
 Peak Python RSS during staging was 44,456 kB. Unattended scheduled execution was verified on 28 December 2026. Both scheduled updates completed successfully in 248.9 and 246.2 seconds. The noon update activated 24,939 IPv4 and 159,810 IPv6 prefixes, with matching persistent snapshots and active IPsets. ER-X, ER-Lite and other models have not been tested with this version.
 
-Model names are unrestricted, not an assurance of compatibility with every EdgeRouter. Check each firmware and CPU build for Bash, awk, flock, stat, sha256sum, logger, /usr/sbin/ipset with hash:net for both families and /usr/bin/curl with HTTPS and --max-filesize. Updates require Python 3.10+ with the standard library, preferably /opt/bin/python3 or otherwise /usr/bin/python3. Boot restore needs neither Python nor Internet. Smaller models must have RAM for two generations of sets, feed processing and /run storage. Check `free -h` and `df -h /run /config` during staging. Legacy firmware may lack these dependencies.
+Model names are unrestricted, not an assurance of compatibility with every EdgeRouter. Check each firmware and CPU build for Bash, awk, flock, stat, sha256sum, logger, /usr/sbin/ipset with hash:net for both families and /usr/bin/curl with HTTPS and --max-filesize. Updates require Python 3.10+ with the standard library, preferably /opt/bin/python3 or otherwise /usr/bin/python3. Boot restore needs neither Python nor Internet. Smaller models must have RAM for two generations of sets, feed processing and /run storage. Check `free -h` and `df -h /run /config` during staging. v3.2 additionally uses up to 64 MiB of persistent feed cache plus at most one new feed during atomic replacement; it limits combined downloaded rows to 600,000. Validate memory and disk usage on smaller models before deployment. Legacy firmware may lack these dependencies.
+
+## What changes in v3.2
+
+The existing cron interval (12 hours), scheduler executable path, Python executable path, offline boot loader and `/config/user-data/blacklist-v3` snapshots remain compatible. The Python policy digest includes a new version marker; the old approval does not authorize the new updater. It will refuse automatic updates until a new preview is explicitly approved. No EdgeOS configuration changes or reboot are needed for existing v3.1 installations.
+
+### Feed configuration
+
+The root legacy list still uses one URL per line. The v3 list supports:
+
+```text
+https://example.org/list.txt
+https://example.org/list.txt interval=11h max-age=48h mode=optional
+https://www.nubi-network.com/list.txt mode=monitor interval=11h max-age=24h
+```
+
+These are independent examples, not a list to paste with duplicate URLs. Defaults are text format, required mode, 11-hour minimum download interval and 48-hour maximum cache age. An 11-hour minimum lets the usual 12-hour cron cadence tolerate ordinary scheduling jitter. Durations are whole hours (1–168), with max-age strictly greater than interval. A download occurs on the first invocation at or after the interval, not at an exact wall-clock time; on a 12-hour schedule a 24-hour minimum can result in a 36-hour gap. A validated cache is reused until the next due download. Feed URLs must be HTTPS, unique, and must not contain credentials. Do not include secret API keys in URLs.
+
+| Mode | On download or validation failure |
+| --- | --- |
+| required (default) | Transport failure may use a still-valid cache. A malformed newly downloaded feed rejects that candidate. No valid cache means no activation. |
+| optional (explicit opt-in) | Reuse a still-valid cache on transport or validation failure. If none is usable, omit that feed with a logged warning; aggregate auto-change limits still apply. |
+| monitor | Fetch and report as for optional, but never include its addresses in the firewall candidate. |
+
+On subsequent invocations, a still-valid cache can be used until the minimum interval elapses, even following a rejected new download. A failed download never renews the cached payload age. **All 12 default sources are required**; optional omission is an explicit policy decision. At least one required source is needed and the normal IPv4/IPv6 candidate minimum and maximum size bounds still apply. The updater does not permit HTTP, ignores no invalid required feed silently, and does not disable TLS checks.
+
+### Spamhaus
+
+The Spamhaus Project provides the [official DROP data and terms](https://www.spamhaus.org/blocklists/do-not-route-or-peer/). The v3.2 examples use [IPv4 NDJSON](https://www.spamhaus.org/drop/drop_v4.json) and [IPv6 NDJSON](https://www.spamhaus.org/drop/drop_v6.json); the provider format is detected by these exact URLs. The parser checks each CIDR family, requires a final timestamp and attribution record, validates the record count if provided, and rejects stale or future timestamps. Legacy text URLs are accepted for transition, also with a minimum 24-hour interval. The raw validated cache retains the provider data, including its attribution, date and terms; source reports retain the timestamp and copyright alongside the combined snapshot. eDROP was incorporated into DROP in 2024 and is not included. No Spamhaus payload can exceed the configured max-age even if a recent download succeeded.
+
+### Persistent cache and reporting
+
+Caches are stored in the root-owned, mode-0700 directory `/config/user-data/blacklist-feed-cache`. Raw validated bytes are stored with a SHA-256 header in mode-0600 files. The cache's modification time tracks the last successful validation (not fallback use). A separate persistent attempt marker enforces the minimum download interval even after a failure or reboot. Future timestamps are rejected; verify NTP before using the updater. No trusted data is replaced by a failed validation. Cache records for removed URLs are pruned. If cache data is lost or corrupt, the current firewall snapshot remains intact; a due successful download or operator-reviewed recovery is needed. Do not bypass minimum intervals to force retries.
+
+After successful preview or automatic candidate creation, inspect:
+
+```bash
+sudo cat /run/edgeos-blacklist/feed-stats.json
+```
+
+The report includes the candidate checksum, each source's row count, cache status/age, and IPv4/IPv6 coverage after allowlist exclusions. `exclusive_addresses` counts addresses covered by that active feed alone, including comparison against the local blacklist; `additional_addresses` for monitor feeds counts only coverage not provided by any active source. These are counts of addresses/ranges, not proof of malicious activity or observed blocked packets. Failed sources are labeled unavailable. IPv6 counts can be extremely large. New activations also retain the report in the snapshot directory. Existing v3.1 snapshots do not have a report. A failed preview removes its ready marker and previous runtime report.
+
+The NUBI entry in the example list is commented out. To evaluate [NUBI](https://www.nubi-network.com/faq.php), uncomment the monitor-mode line, run a preview, and examine its extra IPv4 coverage and availability over several scheduled intervals. Evaluate false-positive risk before enabling firewall inclusion. Changing a feed's mode or other policy requires fresh manual approval even for monitor mode.
+
+### Upgrade an existing v3.1 installation
+
+Use a local trusted management session. Review the Git branch and verify downloads before copying. The existing scheduler can remain installed: both generations use the same runtime lock, and the new policy digest prevents unattended activation before review. Work away from the scheduled tick; do not run two updaters concurrently.
+
+1. Back up the full startup configuration, scripts, hook, feed list, whitelist and current/previous snapshots in a root-only directory, preferably with a secure off-router copy. Wait for any updater to finish. Verify your existing v3.1 boot hook and current snapshot. Stage the new Python file and proposed URL list in a private directory; preserve any site-specific edits to the list. Keep the existing whitelist and optional local blacklist.
+2. Syntax-check the new script. Review the proposed list with `diff -u` against your current list. For a standard v3.1 list, replace only the two Spamhaus text URLs with their JSON URLs; other old URL-only lines are accepted with defaults. The v3.2 sample has the full list and optional NUBI monitor entry.
+3. Under the existing updater lock, install the new Python script (0700) and reviewed URL list (0600), owned by root. Use atomic rename of staged files on the destination filesystem. No wrapper, boot hook or scheduler change is needed for an existing v3.1 installation. Do not modify `config.boot`.
+4. Run `sudo /opt/bin/python3 -I /config/scripts/edgeos-blacklist.py --stage-test` (or use the installed Python 3.10+ interpreter). Review both candidate lists, protected ranges, report, counts and resource usage. Confirm the live IPsets and snapshot index are unchanged. Apply only the reviewed checksum with `--apply HASH` within one hour. If a candidate is rejected, the former snapshot remains active. A later successful `--auto` must be verified before treating this as production-ready. Boot restore remains unchanged.
+5. To revert to v3.1, restore the backed-up Python file and matching URL list under the shared lock. Keep the backed-up v3.1 snapshot pair and index; the old updater will require policy approval if v3.2 activated a newer snapshot. Review and reapprove v3.1 or restore the complete verified backup pair and index under the lock, then use the offline loader. Do not restore only an index referring to missing snapshots. No scheduler path change is necessary.
+
+The full installation steps below are for migrations from earlier or different implementations.
 
 ## Migrate an existing dual-stack installation
 
-Use a local management connection and keep recovery access. This release expects populated Nets4-BlackList and Nets6-BlackList hash:net sets with 100 to 262144 entries each and plain address or CIDR members. First activation snapshots both live sets. Empty installations need a populated baseline before migration. Existing firewall rule order and references stay under your control.
+Use a local management connection and keep recovery access. This development version expects populated Nets4-BlackList and Nets6-BlackList hash:net sets with 100 to 262144 entries each and plain address or CIDR members. First activation snapshots both live sets. Empty installations need a populated baseline before migration. Existing firewall rule order and references stay under your control.
 
 1. Before changing any scheduler settings, back up the complete startup configuration (`/config/config.boot`), scheduler settings, scripts, boot hook, exclusions and snapshots outside post-config.d. Verify the backup and keep a secure off-router copy. Configuration backups can contain credentials. Disable the old job only after checking the configuration diff; after any commit failure, stop and inspect the active configuration. Never save a failed commit. Wait for any active updater to exit. The old model-specific preview and new runtime directories use different locks. Never run both writers together.
-2. Review the 12 example HTTPS feeds and provider terms. Entries must be addresses or CIDRs with optional # or semicolon comments. A download failure may reuse a validated cache less than 24 hours old. A parse failure rejects the candidate. Keep your existing LocalWhiteList.txt and optional LocalBlackList.txt. Explicitly add your WAN, VPN endpoints, DNS and delegated prefixes to the whitelist before switching. Earlier private builds embedded site exemptions. This version removes those. Whitelist entries override all feeds.
+2. Review the 12 example HTTPS feeds and provider terms. Keep your existing LocalWhiteList.txt and optional LocalBlackList.txt. Explicitly add your WAN, VPN endpoints, DNS and delegated prefixes to the whitelist before switching. Earlier private builds embedded site exemptions. This version removes those. Whitelist entries override all feeds. See the feed policy rules below.
 3. Copy the v3 files to a private staging directory on the router. Run the following from that directory. Back up the existing URL list before replacing it. Skip the example whitelist install if you already have one.
 
 ```bash

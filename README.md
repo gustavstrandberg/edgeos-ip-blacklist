@@ -1,6 +1,6 @@
 # EdgeOS IP blacklist
 
-Choose the implementation before copying files. The [v3.1.0](v3/README.md) provides a reviewed dual-stack migration for existing installations. The original Bash installation remains below. Keep the loader and updater from the same generation together.
+Choose the implementation before copying files. The [v3.2 development branch](v3/README.md) (stable: [v3.1.0](https://github.com/gustavstrandberg/edgeos-ip-blacklist/tree/v3.1.0/v3)) provides a reviewed dual-stack migration for existing installations. The original Bash installation remains below. Keep the loader and updater from the same generation together.
 
 ## Ubiquiti Networks EdgeRouter Firewall BlockList Management
 -------------------------------------------------------------

@@ -1,5 +1,15 @@
 # Changes
 
+## v3.2.0 (development; not released)
+
+- Accept provider-specific feed intervals, bounded cache age, and explicit required, optional or monitor modes. Keep all existing active feeds required by default.
+- Use native Spamhaus DROP IPv4/IPv6 NDJSON, validate its metadata and family, retain attribution and enforce a minimum 24-hour download interval.
+- Persist checksummed, validated feed caches and download-attempt timestamps across reboots. Retain the previous snapshot on failure; do not renew cache age on fallback.
+- Report per-source address coverage after exclusions, exclusive coverage and monitor-only incremental coverage. Keep the optional NUBI feed commented out pending evaluation.
+- Preserve the v3 snapshot format, boot loader, scheduler wrapper and policy approval, staging and rollback workflow. Require new manual approval after upgrading.
+- Refresh the historical legacy feed catalog without changing its enabled sources.
+- Add offline tests for format/metadata validation, caching, failure handling, policy, exclusive address counts and monitor isolation. Live feed and router validation pending.
+
 ## v3.1.0 - 2026-12-28
 
 - Add an optional dual-stack updater and offline boot loader under v3. The root scripts retain their original behavior.
